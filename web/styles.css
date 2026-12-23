@@ -85,3 +85,24 @@ input:focus-visible,select:focus-visible,textarea:focus-visible,button:focus-vis
   .days select{width:4.4rem;padding:6px 2px}
   .days .dt b{font-size:.88rem}
 }
+
+/* Coach attendance */
+.chip.absent[aria-pressed="true"]{background:var(--warn-soft);border-color:var(--warn);color:var(--warn)}
+.pill.bad{background:var(--warn-soft);color:var(--danger)}
+.pill.muted{background:var(--bg);color:var(--muted)}
+.warn-text{color:var(--warn);font-weight:600}
+.f.hrs{flex-direction:row;align-items:center}
+.f.hrs input{width:4.6rem;padding:6px}
+.f.hrs::after{content:"hrs";font-weight:600;color:var(--muted);margin-left:6px}
+.attcheck{flex:1 0 100%;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.attcheck .btn.link{padding:2px 0}
+.issues{flex:1 0 100%;margin:4px 0 0;padding-left:18px;font-size:.88rem;color:var(--ink)}
+.issues li{margin:2px 0}
+details.others{margin-top:8px;border-top:1px solid var(--line);padding-top:8px}
+details.others summary{cursor:pointer;font-weight:600;color:var(--muted);padding:6px 0}
+.check{display:flex;align-items:center;gap:8px;font-weight:600;font-size:.9rem}
+.check input{width:20px;height:20px;accent-color:var(--accent)}
+.check .note{font-weight:400}
+.session h3{margin:0;font-family:var(--display);font-size:1.15rem}
+.chip.offday[aria-pressed="false"]{opacity:.6;border-style:dashed}
+.attsum{font-size:.95rem;line-height:1.6}

@@ -1,4 +1,6 @@
 // POST { period_key: "2026-10", rows: [{date, hours, rate}], notes?: string }
+// Coaches whose timesheet comes from attendance (employees.attendance_tracked) send no rows:
+// their dates, sessions and hours are built here from session_attendance, at their set rate.
 // Verifies the coach, saves the timesheet (database re-checks every row and computes the total),
 // builds the PDF and emails it to the admins with a copy to the coach.
 import { adminClient, cors, env, json, userFromRequest } from "../_shared/http.ts";
@@ -27,16 +29,41 @@ Deno.serve(async (req) => {
     const periodKey = String(body?.period_key ?? "");
     let period;
     try { period = periodByKey(periodKey); } catch { return json({ error: "Pick a valid pay period." }, 400); }
-    if (!Array.isArray(body?.rows) || body.rows.length === 0) return json({ error: "Tick at least one date you worked." }, 400);
-
-    // Mark which dates fall outside the coach's set workdays, so admins can spot extras.
-    const workdays: number[] = emp.workdays ?? [];
-    const rows: TimesheetRow[] = body.rows.slice(0, 31).map((r: TimesheetRow) => ({
-      date: String(r.date),
-      hours: Number(r.hours),
-      rate: Number(r.rate),
-      extra: !workdays.includes(parseIso(String(r.date)).getUTCDay()),
-    }));
+    let rows: TimesheetRow[];
+    if (emp.attendance_tracked) {
+      // Locked timesheet: one row per date the coach was marked on a session
+      const iso = (d: Date) => d.toISOString().slice(0, 10);
+      const { data: att, error: attErr } = await admin
+        .from("session_attendance")
+        .select("work_date, hours, training_sessions(name)")
+        .eq("employee_id", emp.id)
+        .gte("work_date", iso(period.start))
+        .lte("work_date", iso(period.end))
+        .order("work_date");
+      if (attErr) return json({ error: attErr.message }, 500);
+      const byDate: Record<string, { hours: number; sessions: string[] }> = {};
+      for (const a of att ?? []) {
+        const d = (byDate[a.work_date] ||= { hours: 0, sessions: [] });
+        d.hours += Number(a.hours);
+        // deno-lint-ignore no-explicit-any
+        d.sessions.push((a as any).training_sessions?.name ?? "Session");
+      }
+      rows = Object.keys(byDate).sort().map((date) => ({
+        date, hours: Math.round(byDate[date].hours * 100) / 100, rate: Number(emp.default_rate), sessions: byDate[date].sessions,
+      }));
+      if (rows.length === 0) return json({ error: "No sessions have been recorded for you in this pay period yet. Check with Ckameron or Demitri." }, 400);
+      if (rows.some((r) => r.hours > 12)) return json({ error: "A day adds up to more than 12 hours of sessions. Ask Ckameron or Demitri to check attendance." }, 400);
+    } else {
+      if (!Array.isArray(body?.rows) || body.rows.length === 0) return json({ error: "Tick at least one date you worked." }, 400);
+      // Mark which dates fall outside the coach's set workdays, so admins can spot extras.
+      const workdays: number[] = emp.workdays ?? [];
+      rows = body.rows.slice(0, 31).map((r: TimesheetRow) => ({
+        date: String(r.date),
+        hours: Number(r.hours),
+        rate: Number(r.rate),
+        extra: !workdays.includes(parseIso(String(r.date)).getUTCDay()),
+      }));
+    }
     const notes = body?.notes ? String(body.notes).slice(0, 1000) : null;
 
     const { data: existing } = await admin.from("submissions").select("status").eq("employee_id", emp.id).eq("period_key", periodKey).maybeSingle();

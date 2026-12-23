@@ -6,6 +6,7 @@ export interface TimesheetRow {
   hours: number;
   rate: number;
   extra?: boolean;
+  sessions?: string[];
 }
 
 export interface TimesheetForPdf {
@@ -87,7 +88,7 @@ export async function buildTimesheetPdf(t: TimesheetForPdf): Promise<Uint8Array>
   const header = () => {
     page.drawRectangle({ x: L - 6, y: y - 6, width: R - L + 12, height: 20, color: rgb(0.90, 0.95, 0.92) });
     text("DATE", cols.date, y, { font: bold, size: 9 });
-    text("TYPE", cols.type, y, { font: bold, size: 9 });
+    text(t.rows.some((r) => r.sessions?.length) ? "SESSIONS" : "TYPE", cols.type, y, { font: bold, size: 9 });
     text("HOURS", cols.hours, y, { font: bold, size: 9 });
     text("RATE", cols.rate, y, { font: bold, size: 9 });
     text("AMOUNT", cols.amt, y, { font: bold, size: 9, right: true });
@@ -103,7 +104,12 @@ export async function buildTimesheetPdf(t: TimesheetForPdf): Promise<Uint8Array>
     }
     const d = parseIso(r.date);
     text(`${WEEKDAYS[d.getUTCDay()]} ${fmt(d)}`, cols.date, y, { size: 10 });
-    text(r.extra ? "Extra" : "Scheduled", cols.type, y, { size: 10, color: r.extra ? rgb(0.63, 0.36, 0) : GREY });
+    if (r.sessions?.length) {
+      let label = r.sessions.join(", ");
+      while (label.length > 3 && reg.widthOfTextAtSize(safe(label), 9) > cols.hours - cols.type - 8) label = label.slice(0, -2);
+      if (label !== r.sessions.join(", ")) label = label.replace(/[ ,]+$/, "") + "...";
+      text(label, cols.type, y, { size: 9, color: GREY });
+    } else text(r.extra ? "Extra" : "Scheduled", cols.type, y, { size: 10, color: r.extra ? rgb(0.63, 0.36, 0) : GREY });
     text(String(r.hours), cols.hours, y, { size: 10 });
     text(`$${r.rate}/hr`, cols.rate, y, { size: 10 });
     text(money(r.hours * r.rate), cols.amt, y, { size: 10, right: true });

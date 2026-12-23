@@ -122,6 +122,7 @@ function renderLogin(sentTo) {
 /* ── Shell with tabs ── */
 function renderShell() {
   const isAdmin = me.role === "admin";
+  const canAttend = isAdmin || !!me.attendance_access;
   const p = currentPeriod();
   app.innerHTML = `
     <div class="head">
@@ -130,6 +131,7 @@ function renderShell() {
     </div>
     <div class="tabs" role="tablist">
       <button role="tab" data-tab="sheet">My timesheet</button>
+      ${canAttend ? `<button role="tab" data-tab="attend">Attendance</button>` : ""}
       ${isAdmin ? `<button role="tab" data-tab="subs">Submissions</button><button role="tab" data-tab="roster">Employees</button><button role="tab" data-tab="settings">Settings</button>` : ""}
       <button role="tab" data-tab="signout" style="margin-left:auto">Sign out</button>
     </div>
@@ -144,7 +146,7 @@ function renderShell() {
 function showTab() {
   for (const b of app.querySelectorAll(".tabs button")) b.setAttribute("aria-selected", b.dataset.tab === tab);
   document.querySelector(".bar")?.remove();
-  ({ sheet: renderSheet, subs: renderSubs, roster: renderRoster, settings: renderSettings }[tab] || renderSheet)();
+  ({ sheet: renderSheet, attend: renderAttendance, subs: renderSubs, roster: renderRoster, settings: renderSettings }[tab] || renderSheet)();
 }
 
 /* ── Timesheet ── */
@@ -165,6 +167,7 @@ const draftKey = (k) => `fe-payroll:${me.id}:${k}`;
 const saveDraft = () => sheet && store(draftKey(sheet.periodKey), { entries: sheet.entries, notes: sheet.notes });
 
 async function renderSheet(periodKey = sheet?.periodKey || currentPeriod().key) {
+  if (me.attendance_tracked) return renderLockedSheet(periodKey);
   const view = $("view");
   view.innerHTML = `<div class="stack">
     <div class="panel">
@@ -240,6 +243,81 @@ async function renderSheet(periodKey = sheet?.periodKey || currentPeriod().key) 
   $("bulkRate").onchange = (e) => { const r = Number(e.target.value); if (!r) return; for (const k in sheet.entries) sheet.entries[k].rate = r; e.target.value = ""; saveDraft(); drawRows(); };
   $("notes").oninput = (e) => { sheet.notes = e.target.value; clearTimeout(saveDraft._t); saveDraft._t = setTimeout(saveDraft, 400); };
   $("submitBtn").onclick = submit;
+}
+
+/* ── Timesheet built from attendance (locked): coach reviews and submits ── */
+async function renderLockedSheet(periodKey) {
+  document.querySelectorAll(".bar").forEach((b) => b.remove());
+  const p = periodByKey(periodKey);
+  $("view").innerHTML = `<div class="stack">
+    <div class="panel">
+      <label class="f">Pay period ${periodSelectHtml("periodSel", periodKey)}</label>
+      <p class="note">Your dates and sessions are filled in from coach attendance, recorded by Ckameron and Demitri. Check them, then submit. If anything is missing or wrong, tell them before you submit so they can fix it. Paid ${fmt(p.pay)}.</p>
+      <div id="status"></div>
+    </div>
+    <div class="panel">
+      <h2>Sessions you coached</h2>
+      <div class="tablewrap"><table class="days">
+        <thead><tr><th>Date</th><th>Sessions</th><th>Hours</th><th style="text-align:right">Amount</th></tr></thead>
+        <tbody id="lockRows"><tr><td colspan="4" class="note">Loading…</td></tr></tbody>
+      </table></div>
+      <label class="f">Notes for admins (optional)<textarea id="notes" rows="2" maxlength="1000" placeholder="e.g. I also covered the Dec 14 clinic"></textarea></label>
+    </div>
+  </div>`;
+  $("periodSel").onchange = (e) => renderLockedSheet(e.target.value);
+  if (tab !== "sheet") return;
+  const bar = document.createElement("div");
+  bar.className = "bar";
+  bar.innerHTML = `<div class="in"><div class="total"><small id="totalMeta"></small><span class="big" id="totalAmt">$0.00</span></div>
+    <button class="btn primary" id="submitBtn" disabled>Submit for payroll</button></div>`;
+  document.body.appendChild(bar);
+
+  const [{ data: att, error }, { data: existing }] = await Promise.all([
+    sb.from("session_attendance").select("work_date, hours, training_sessions(name)").eq("employee_id", me.id)
+      .gte("work_date", iso(p.start)).lte("work_date", iso(p.end)).order("work_date"),
+    sb.from("submissions").select("*").eq("employee_id", me.id).eq("period_key", periodKey).maybeSingle(),
+  ]);
+  if (error) { $("lockRows").innerHTML = `<tr><td colspan="4"><div class="notice">${esc(error.message)}</div></td></tr>`; return; }
+  const byDate = {};
+  for (const a of att || []) { const d = (byDate[a.work_date] ||= { hours: 0, sessions: [] }); d.hours += Number(a.hours); d.sessions.push(a.training_sessions?.name || "Session"); }
+  const dates = Object.keys(byDate).sort();
+  const rate = Number(me.default_rate);
+  let hours = 0;
+  $("lockRows").innerHTML = dates.length ? dates.map((k) => {
+    const d = parseIso(k), r = byDate[k], h = Math.round(r.hours * 100) / 100; hours += h;
+    return `<tr><td class="dt"><b>${WD[d.getDay()]} ${fmtShort(d)}</b></td><td>${esc(r.sessions.join(", "))}</td><td>${h}</td><td class="amt">${money(h * rate)}</td></tr>`;
+  }).join("") : `<tr><td colspan="4" class="note">No sessions recorded for you in this period yet. They appear here as Ckameron and Demitri mark attendance.</td></tr>`;
+  hours = Math.round(hours * 100) / 100;
+  $("totalAmt").textContent = money(hours * rate);
+  $("totalMeta").textContent = `${dates.length} day${dates.length === 1 ? "" : "s"} · ${hours} hrs · ${money(rate)}/hr`;
+  $("notes").value = existing?.notes || "";
+
+  // status of an earlier submission, and whether attendance changed since
+  const st = $("status");
+  const btn = $("submitBtn");
+  const paid = existing?.status === "paid";
+  if (existing) {
+    const same = existing.rows.length === dates.length && existing.rows.every((r) => byDate[r.date] && Math.abs(Number(r.hours) - byDate[r.date].hours) < 0.01);
+    st.innerHTML = `<div class="${paid ? "ok" : "notice"}">${paid ? "Paid" : "Submitted"} ${new Date(paid ? existing.paid_at || existing.submitted_at : existing.submitted_at).toLocaleDateString("en-US")} · ${money(existing.total)}
+      ${paid ? "" : same ? " · Up to date." : " · Attendance changed since you submitted. Review and submit again."}</div>
+      <div class="acts" style="margin-top:8px"><button class="btn small" id="myPdf">Download my PDF</button></div>`;
+    $("myPdf").onclick = () => downloadPdf(existing.id, $("myPdf"));
+  }
+  btn.disabled = paid || !dates.length;
+  btn.textContent = paid ? "Paid — locked" : existing ? "Submit again" : "Submit for payroll";
+  $("notes").disabled = paid;
+  btn.onclick = async () => {
+    btn.disabled = true; btn.textContent = "Submitting…";
+    const { data, error } = await sb.functions.invoke("submit-timesheet", { body: { period_key: periodKey, notes: $("notes").value.trim(), rows: [] } });
+    if (error) {
+      let msg = "Couldn't submit. Check your connection and try again.";
+      try { msg = (await error.context.json()).error || msg; } catch {}
+      toast(msg); btn.disabled = false; btn.textContent = existing ? "Submit again" : "Submit for payroll"; return;
+    }
+    toast(data.emailed ? `Submitted · ${money(data.total)} · emailed to admins` : `Submitted · ${money(data.total)}`);
+    await renderLockedSheet(periodKey);
+    if (!data.emailed && data.emailError) $("status").insertAdjacentHTML("beforeend", `<div class="notice" style="margin-top:8px">Saved for admins, but the email didn't go out: ${esc(data.emailError)}</div>`);
+  };
 }
 
 function renderStatus() {
@@ -326,12 +404,17 @@ async function renderSubs(periodKey = currentPeriod().key) {
     <div class="list" id="subsList"><div class="note">Loading…</div></div>
   </div></div>`;
   $("subsPeriod").onchange = (e) => renderSubs(e.target.value);
-  const [{ data: subs, error }, { data: emps }] = await Promise.all([
+  const p = periodByKey(periodKey);
+  const [{ data: subs, error }, { data: emps }, { data: att }, { data: firstAtt }] = await Promise.all([
     sb.from("submissions").select("*, employees(full_name, email)").eq("period_key", periodKey),
     sb.from("employees").select("id, full_name, active").eq("active", true).order("full_name"),
+    sb.from("session_attendance").select("employee_id, work_date, hours, training_sessions(name)").gte("work_date", iso(p.start)).lte("work_date", iso(p.end)),
+    sb.from("session_attendance").select("work_date").order("work_date").limit(1),
   ]);
   if (error) { $("subsList").innerHTML = `<div class="notice">${esc(error.message)}</div>`; return; }
-  const p = periodByKey(periodKey);
+  const trackedFrom = firstAtt?.[0]?.work_date || null; // dates before attendance tracking began aren't checked
+  const attBy = {};
+  for (const a of att || []) (((attBy[a.employee_id] ||= {})[a.work_date]) ||= []).push({ hours: a.hours, session: a.training_sessions?.name || "Session" });
   subs.sort((a, b) => a.employees.full_name.localeCompare(b.employees.full_name));
   const total = subs.reduce((a, s) => a + Number(s.total), 0);
   const paid = subs.filter((s) => s.status === "paid").length;
@@ -343,7 +426,10 @@ async function renderSubs(periodKey = currentPeriod().key) {
     el.innerHTML = `<div class="who"><b>${esc(s.employees.full_name)}</b><span>${s.days} days · ${Number(s.hours)} hrs · submitted ${new Date(s.submitted_at).toLocaleDateString("en-US")}${s.emailed_at ? "" : " · not emailed"}${s.notes ? " · has notes" : ""}</span></div>
       <span class="pill ${s.status === "paid" ? "" : "warn"}">${s.status === "paid" ? "Paid" : "Awaiting payment"}</span>
       <span class="money">${money(s.total)}</span>
-      <div class="acts"><button class="btn small" data-pdf>PDF</button><button class="btn small" data-paid>${s.status === "paid" ? "Reopen" : "Mark paid"}</button></div>`;
+      <div class="acts"><button class="btn small" data-pdf>PDF</button><button class="btn small" data-paid>${s.status === "paid" ? "Reopen" : "Mark paid"}</button></div>
+      ${attendanceCheckHtml(s, attBy[s.employee_id] || {}, trackedFrom, p)}`;
+    const tog = el.querySelector("[data-issues]");
+    if (tog) tog.onclick = () => { const box = el.querySelector(".issues"); box.hidden = !box.hidden; tog.textContent = box.hidden ? "Show details" : "Hide details"; };
     el.querySelector("[data-pdf]").onclick = (e) => downloadPdf(s.id, e.target);
     el.querySelector("[data-paid]").onclick = async (e) => {
       e.target.disabled = true;
@@ -364,6 +450,136 @@ async function renderSubs(periodKey = currentPeriod().key) {
   if (!list.children.length) list.innerHTML = `<div class="note">No coaches on the roster yet. Add them in Employees.</div>`;
 }
 
+/* ── Compare a submission with recorded session attendance ── */
+// recs: { 'YYYY-MM-DD': [{hours, session}] } for one coach
+function attendanceCheckHtml(s, recs, trackedFrom, p) {
+  if (!trackedFrom) return `<div class="attcheck"><span class="pill muted">Attendance not tracked yet</span></div>`;
+  const issues = [];
+  const claimed = new Set();
+  const dayLabel = (k) => { const d = parseIso(k); return `${WD[d.getDay()]} ${fmtShort(d)}`; };
+  const sum = (list) => Math.round(list.reduce((a, r) => a + Number(r.hours), 0) * 100) / 100;
+  const names = (list) => list.map((r) => r.session).join(", ");
+  for (const r of s.rows) {
+    claimed.add(r.date);
+    if (r.date < trackedFrom) continue;
+    const list = recs[r.date] || [];
+    if (!list.length) issues.push(`${dayLabel(r.date)}: claimed ${r.hours} hrs, not marked on any session`);
+    else if (Number(r.hours) > sum(list)) issues.push(`${dayLabel(r.date)}: claimed ${r.hours} hrs, sessions add up to ${sum(list)} hrs (${names(list)})`);
+  }
+  for (const k of Object.keys(recs).sort()) {
+    if (!claimed.has(k)) issues.push(`${dayLabel(k)}: ran ${names(recs[k])} (${sum(recs[k])} hrs) but not on timesheet`);
+  }
+  const partial = trackedFrom > iso(p.start) ? ` · checked from ${fmtShort(parseIso(trackedFrom))}` : "";
+  if (!issues.length) return `<div class="attcheck"><span class="pill">✓ Matches attendance${partial}</span></div>`;
+  return `<div class="attcheck"><span class="pill bad">${issues.length} attendance mismatch${issues.length === 1 ? "" : "es"}${partial}</span>
+    <button class="btn link small" data-issues>Show details</button>
+    <ul class="issues" hidden>${issues.map((i) => `<li>${esc(i)}</li>`).join("")}</ul></div>`;
+}
+
+/* ── Coach attendance per session (admins + people with attendance access) ── */
+let attDate = null;
+async function renderAttendance(dateStr = attDate || iso(new Date())) {
+  attDate = dateStr;
+  const d = parseIso(dateStr), dow = d.getDay();
+  const weekAgo = (() => { const x = parseIso(dateStr); x.setDate(x.getDate() - 7); return iso(x); })();
+  $("view").innerHTML = `<div class="stack">
+    <div class="panel">
+      <div class="head" style="margin:0"><h2>Coach attendance</h2>
+        <div class="acts"><button class="btn small" id="attPrev" aria-label="Previous day">‹</button>
+          <input type="date" id="attDate" value="${dateStr}" style="width:auto">
+          <button class="btn small" id="attNext" aria-label="Next day">›</button>
+          <button class="btn small" id="attToday">Today</button></div></div>
+      <p class="note">Tap the coaches who ran each session on ${WD[dow]} ${fmt(d)}. Each tap saves. Admins check timesheets against this before running payroll.</p>
+      <div id="attSummary" class="attsum"></div>
+      <div class="acts"><button class="btn small" id="attCopy">Copy coaches from last ${WD[dow]}</button></div>
+    </div>
+    <div id="attSessions" class="stack"><div class="note">Loading…</div></div>
+  </div>`;
+  const shift = (n) => { const x = parseIso(attDate); x.setDate(x.getDate() + n); renderAttendance(iso(x)); };
+  $("attPrev").onclick = () => shift(-1);
+  $("attNext").onclick = () => shift(1);
+  $("attToday").onclick = () => renderAttendance(iso(new Date()));
+  $("attDate").onchange = (e) => e.target.value && renderAttendance(e.target.value);
+
+  const [{ data: roster, error: e1 }, { data: sessions, error: e2 }, { data: recs, error: e3 }] = await Promise.all([
+    sb.rpc("attendance_roster"),
+    sb.from("training_sessions").select("*").eq("active", true).order("sort").order("name"),
+    sb.from("session_attendance").select("*").eq("work_date", dateStr),
+  ]);
+  if (attDate !== dateStr) return; // moved to another day while loading
+  const err = e1 || e2 || e3;
+  if (err) { $("attSessions").innerHTML = `<div class="notice">${esc(err.message)}</div>`; return; }
+  const coaches = roster || [];
+  const names = Object.fromEntries(coaches.map((c) => [c.id, c.full_name]));
+  const today = (sessions || []).filter((s) => (s.weekdays || []).includes(dow));
+  const otherSessions = (sessions || []).filter((s) => !(s.weekdays || []).includes(dow));
+  const marks = {}; // session_id -> { employee_id -> row }
+  for (const r of recs || []) (marks[r.session_id] ||= {})[r.employee_id] = r;
+  // a session from another day shows up here too if someone was marked on it
+  const shown = [...today, ...otherSessions.filter((s) => marks[s.id])];
+  const hidden = otherSessions.filter((s) => !marks[s.id]);
+  // coaches whose timesheet comes from attendance; those scheduled on this weekday first
+  const sortedCoaches = [...coaches].sort((a, b) => ((b.workdays || []).includes(dow) - (a.workdays || []).includes(dow)) || a.full_name.localeCompare(b.full_name));
+
+  const cardHtml = (s) => {
+    const m = marks[s.id] || {};
+    const on = Object.keys(m).length;
+    const last = Object.values(m).sort((a, b) => b.recorded_at.localeCompare(a.recorded_at))[0];
+    return `<div class="panel session" data-sess="${s.id}">
+      <div class="head" style="margin:0"><h3>${esc(s.name)}</h3><span class="pill ${on ? "" : "muted"}">${on} coach${on === 1 ? "" : "es"} · ${Number(s.hours)} hrs</span></div>
+      <div class="chips">${sortedCoaches.map((c) => `<button type="button" class="chip${(c.workdays || []).includes(dow) ? "" : " offday"}" data-emp="${c.id}" aria-pressed="${!!m[c.id]}">${esc(c.full_name)}</button>`).join("")}</div>
+      <p class="note">${last ? `Last change by ${esc(names[last.recorded_by] || "admin")} at ${new Date(last.recorded_at).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" })}` : "No coaches marked yet"}</p>
+    </div>`;
+  };
+  const draw = () => {
+    const box = $("attSessions");
+    if (!(sessions || []).length) { box.innerHTML = `<div class="panel"><p class="note">No sessions set up yet. An admin adds them in Settings → Sessions.</p></div>`; return; }
+    box.innerHTML = (shown.length ? shown.map(cardHtml).join("") : `<div class="panel"><p class="note">No sessions normally run on ${WD[dow]}s.</p></div>`)
+      + (hidden.length ? `<div class="panel"><label class="f">Add a session that ran today (extra or makeup)
+          <select id="attAddSess"><option value="">Choose a session…</option>${hidden.map((s) => `<option value="${s.id}">${esc(s.name)}</option>`).join("")}</select></label></div>` : "");
+    // summary: hours per coach today
+    const per = {};
+    for (const sid in marks) for (const eid in marks[sid]) (per[eid] ||= { hrs: 0, n: [] }), per[eid].hrs += Number(marks[sid][eid].hours), per[eid].n.push((sessions || []).find((s) => s.id === sid)?.name || "Session");
+    const ids = Object.keys(per).sort((a, b) => (names[a] || "").localeCompare(names[b] || ""));
+    $("attSummary").innerHTML = ids.length
+      ? `<b>${ids.length}</b> coach${ids.length === 1 ? "" : "es"} worked today: ` + ids.map((id) => `${esc(names[id] || "Coach")} <b>${Math.round(per[id].hrs * 100) / 100} hrs</b>`).join(" · ")
+      : `<span class="warn-text">No coaches marked for ${WD[dow]} ${fmtShort(d)} yet</span>`;
+    const add = $("attAddSess");
+    if (add) add.onchange = () => { const s = hidden.find((x) => x.id === add.value); if (!s) return; hidden.splice(hidden.indexOf(s), 1); shown.push(s); draw(); };
+  };
+  draw();
+
+  $("attSessions").onclick = async (e) => {
+    const b = e.target.closest("[data-emp]"); if (!b) return;
+    const sid = b.closest("[data-sess]").dataset.sess, eid = b.dataset.emp;
+    const s = (sessions || []).find((x) => x.id === sid);
+    b.disabled = true;
+    if (marks[sid]?.[eid]) {
+      const { error } = await sb.from("session_attendance").delete().eq("session_id", sid).eq("employee_id", eid).eq("work_date", dateStr);
+      if (error) { b.disabled = false; return toast(error.message); }
+      delete marks[sid][eid];
+    } else {
+      const { data, error } = await sb.from("session_attendance").insert({ session_id: sid, employee_id: eid, work_date: dateStr, hours: Number(s.hours) }).select().single();
+      if (error) { b.disabled = false; return toast(error.message); }
+      (marks[sid] ||= {})[eid] = data;
+    }
+    draw();
+  };
+  $("attCopy").onclick = async () => {
+    const { data: prev, error } = await sb.from("session_attendance").select("session_id, employee_id").eq("work_date", weekAgo);
+    if (error) return toast(error.message);
+    const active = new Set((sessions || []).map((s) => s.id));
+    const rows = (prev || []).filter((r) => active.has(r.session_id) && !marks[r.session_id]?.[r.employee_id])
+      .map((r) => ({ session_id: r.session_id, employee_id: r.employee_id, work_date: dateStr, hours: Number((sessions || []).find((s) => s.id === r.session_id).hours) }));
+    if (!(prev || []).length) return toast(`Nothing was marked on ${fmtShort(parseIso(weekAgo))}`);
+    if (!rows.length) return toast("Already matches last week");
+    const { error: e2 } = await sb.from("session_attendance").insert(rows);
+    if (e2) return toast(e2.message);
+    toast(`Copied ${rows.length} from ${fmtShort(parseIso(weekAgo))}. Untick anyone who wasn't there.`);
+    renderAttendance(dateStr);
+  };
+}
+
 /* ── Admin: employees ── */
 let formDays = [];
 async function renderRoster() {
@@ -380,13 +596,15 @@ async function renderRoster() {
         <label class="f">Default hours per day<input id="empHours" type="number" step="0.25" min="0.25" max="12" value="1.5"></label>
         <label class="f">Access<select id="empRole"><option value="coach">Coach</option><option value="admin">Admin</option></select></label>
       </div>
+      <label class="check"><input type="checkbox" id="empTracked" checked> Timesheet comes from attendance <span class="note">(dates and sessions are locked; they review and submit)</span></label>
+      <label class="check"><input type="checkbox" id="empAttend"> Can record coach attendance <span class="note">(admins always can)</span></label>
       <div class="f">Set workdays<div class="chips" id="empDays"></div></div>
       <div class="acts"><button class="btn primary" id="saveEmp">Save employee</button><button class="btn" id="cancelEmp" hidden>Cancel</button></div>
     </div>
     <div class="panel"><h2>Roster</h2><div class="list" id="rosterList"><div class="note">Loading…</div></div></div>
   </div>`;
   const chips = () => ($("empDays").innerHTML = WD.map((n, i) => `<button type="button" class="chip" aria-pressed="${formDays.includes(i)}" data-d="${i}">${n}</button>`).join(""));
-  const reset = () => { $("empId").value = ""; $("empName").value = ""; $("empEmail").value = ""; $("empRate").value = "45"; $("empHours").value = "1.5"; $("empRole").value = "coach"; formDays = []; chips(); $("empFormTitle").textContent = "Add employee"; $("cancelEmp").hidden = true; };
+  const reset = () => { $("empId").value = ""; $("empName").value = ""; $("empEmail").value = ""; $("empRate").value = "45"; $("empHours").value = "1.5"; $("empRole").value = "coach"; $("empAttend").checked = false; $("empTracked").checked = true; formDays = []; chips(); $("empFormTitle").textContent = "Add employee"; $("cancelEmp").hidden = true; };
   reset();
   $("empDays").onclick = (e) => { const d = e.target.dataset?.d; if (d === undefined) return; const n = Number(d); formDays = formDays.includes(n) ? formDays.filter((x) => x !== n) : [...formDays, n]; chips(); };
   $("cancelEmp").onclick = reset;
@@ -394,7 +612,7 @@ async function renderRoster() {
     const row = {
       full_name: $("empName").value.trim(), email: $("empEmail").value.trim().toLowerCase(),
       default_rate: Number($("empRate").value), default_hours: parseFloat($("empHours").value) || 1,
-      role: $("empRole").value, workdays: formDays.slice().sort(), active: true,
+      role: $("empRole").value, attendance_access: $("empAttend").checked, attendance_tracked: $("empTracked").checked, workdays: formDays.slice().sort(), active: true,
     };
     if (!row.full_name || !row.email.includes("@")) return toast("Enter a name and email");
     const id = $("empId").value;
@@ -412,12 +630,12 @@ async function renderRoster() {
     list.innerHTML = data.length ? "" : `<div class="note">No employees yet. Add your first coach above.</div>`;
     for (const e of data) {
       const el = document.createElement("div"); el.className = "item";
-      el.innerHTML = `<div class="who"><b>${esc(e.full_name)}${e.role === "admin" ? ' <span class="pill">Admin</span>' : ""}${e.active ? "" : ' <span class="pill warn">Inactive</span>'}</b>
+      el.innerHTML = `<div class="who"><b>${esc(e.full_name)}${e.role === "admin" ? ' <span class="pill">Admin</span>' : ""}${e.attendance_access ? ' <span class="pill">Takes attendance</span>' : ""}${e.attendance_tracked ? ' <span class="pill muted">From attendance</span>' : ""}${e.active ? "" : ' <span class="pill warn">Inactive</span>'}</b>
         <span>${esc(e.email)} · ${(e.workdays || []).map((d) => WD[d]).join(", ") || "no set days"} · ${money(e.default_rate)}/hr · ${Number(e.default_hours)} hrs/day</span></div>
         <div class="acts"><button class="btn small" data-edit>Edit</button>${e.id === me.id ? "" : `<button class="btn small" data-act>${e.active ? "Deactivate" : "Reactivate"}</button>`}</div>`;
       el.querySelector("[data-edit]").onclick = () => {
         $("empId").value = e.id; $("empName").value = e.full_name; $("empEmail").value = e.email; $("empRate").value = String(e.default_rate);
-        $("empHours").value = Number(e.default_hours); $("empRole").value = e.role; formDays = [...(e.workdays || [])]; chips();
+        $("empHours").value = Number(e.default_hours); $("empRole").value = e.role; $("empAttend").checked = !!e.attendance_access; $("empTracked").checked = !!e.attendance_tracked; formDays = [...(e.workdays || [])]; chips();
         $("empFormTitle").textContent = `Edit ${e.full_name}`; $("cancelEmp").hidden = false; window.scrollTo({ top: 0, behavior: "smooth" });
       };
       const act = el.querySelector("[data-act]");
@@ -439,7 +657,49 @@ async function renderSettings() {
     <p class="note">Every submitted timesheet PDF is emailed here automatically. The coach gets a copy.</p>
     <label class="f">Admin email addresses (comma-separated)<input id="adminEmails" placeholder="payroll@futurelitez.com, owner@futurelitez.com"></label>
     <div class="acts"><button class="btn primary" id="saveSettings">Save</button></div>
+  </div>
+  <div class="panel">
+    <h2 id="sessFormTitle">Sessions</h2>
+    <p class="note">The sessions coaches are marked on in Attendance. Length sets how many hours each session counts for when timesheets are checked.</p>
+    <input type="hidden" id="sessId">
+    <div class="row">
+      <label class="f">Session name<input id="sessName" maxlength="60" placeholder="Elitez Advanced"></label>
+      <label class="f">Length (hours)<input id="sessHours" type="number" step="0.25" min="0.25" max="12" value="1"></label>
+    </div>
+    <div class="f">Runs on<div class="chips" id="sessDays"></div></div>
+    <div class="acts"><button class="btn primary" id="saveSess">Add session</button><button class="btn" id="cancelSess" hidden>Cancel</button></div>
+    <div class="list" id="sessList"><div class="note">Loading…</div></div>
   </div></div>`;
+  let sDays = [];
+  const sChips = () => ($("sessDays").innerHTML = WD.map((n, i) => `<button type="button" class="chip" aria-pressed="${sDays.includes(i)}" data-d="${i}">${n}</button>`).join(""));
+  const sReset = () => { $("sessId").value = ""; $("sessName").value = ""; $("sessHours").value = "1"; sDays = []; sChips(); $("saveSess").textContent = "Add session"; $("cancelSess").hidden = true; };
+  sReset();
+  $("sessDays").onclick = (e) => { const d = e.target.dataset?.d; if (d === undefined) return; const n = Number(d); sDays = sDays.includes(n) ? sDays.filter((x) => x !== n) : [...sDays, n]; sChips(); };
+  $("cancelSess").onclick = sReset;
+  $("saveSess").onclick = async () => {
+    const row = { name: $("sessName").value.trim(), hours: parseFloat($("sessHours").value), weekdays: sDays.slice().sort() };
+    if (!row.name) return toast("Enter a session name");
+    if (!(row.hours > 0 && row.hours <= 12)) return toast("Length must be between 0.25 and 12 hours");
+    const id = $("sessId").value;
+    const { error } = id ? await sb.from("training_sessions").update(row).eq("id", id) : await sb.from("training_sessions").insert(row);
+    if (error) return toast(error.message);
+    toast(`Saved ${row.name}`); sReset(); loadSess();
+  };
+  async function loadSess() {
+    const { data, error } = await sb.from("training_sessions").select("*").order("active", { ascending: false }).order("sort").order("name");
+    const list = $("sessList");
+    if (error) { list.innerHTML = `<div class="notice">${esc(error.message)}</div>`; return; }
+    list.innerHTML = data.length ? "" : `<div class="note">No sessions yet.</div>`;
+    for (const x of data) {
+      const el = document.createElement("div"); el.className = "item";
+      el.innerHTML = `<div class="who"><b>${esc(x.name)}${x.active ? "" : ' <span class="pill warn">Hidden</span>'}</b><span>${(x.weekdays || []).map((d) => WD[d]).join(", ") || "no set days"} · ${Number(x.hours)} hrs</span></div>
+        <div class="acts"><button class="btn small" data-edit>Edit</button><button class="btn small" data-act>${x.active ? "Hide" : "Show"}</button></div>`;
+      el.querySelector("[data-edit]").onclick = () => { $("sessId").value = x.id; $("sessName").value = x.name; $("sessHours").value = Number(x.hours); sDays = [...(x.weekdays || [])]; sChips(); $("saveSess").textContent = "Save session"; $("cancelSess").hidden = false; $("sessName").focus(); };
+      el.querySelector("[data-act]").onclick = async () => { const { error } = await sb.from("training_sessions").update({ active: !x.active }).eq("id", x.id); if (error) return toast(error.message); loadSess(); };
+      list.appendChild(el);
+    }
+  }
+  loadSess();
   const { data } = await sb.from("settings").select("admin_emails").eq("id", 1).single();
   $("adminEmails").value = (data?.admin_emails || []).join(", ");
   $("saveSettings").onclick = async () => {
