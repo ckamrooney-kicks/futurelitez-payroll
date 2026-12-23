@@ -25,6 +25,8 @@ Deno.serve(async (req) => {
     const { data: emp } = await admin.from("employees").select("*").eq("email", caller.email).eq("active", true).maybeSingle();
     if (!emp) return json({ error: "Your email isn't on the FuturElitez payroll roster. Ask an admin to add you." }, 403);
 
+    if (emp.role === "admin") return json({ error: "Admins don't submit timesheets." }, 400);
+
     const body = await req.json().catch(() => null);
     const periodKey = String(body?.period_key ?? "");
     let period;

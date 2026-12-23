@@ -124,13 +124,14 @@ function renderShell() {
   const isAdmin = me.role === "admin";
   const canAttend = isAdmin || !!me.attendance_access;
   const p = currentPeriod();
+  if (isAdmin && tab === "sheet") tab = "attend"; // admins don't submit timesheets
   app.innerHTML = `
     <div class="head">
       <div><div class="eyebrow">FuturElitez · ${esc(me.full_name)}</div><h1>Coach Payroll</h1></div>
       <div class="period"><span class="eyebrow">Current pay period</span><b>${p.label}</b><span class="pill">Paid ${fmt(p.pay)}</span></div>
     </div>
     <div class="tabs" role="tablist">
-      <button role="tab" data-tab="sheet">My timesheet</button>
+      ${isAdmin ? "" : `<button role="tab" data-tab="sheet">My timesheet</button>`}
       ${canAttend ? `<button role="tab" data-tab="attend">Attendance</button>` : ""}
       ${isAdmin ? `<button role="tab" data-tab="subs">Submissions</button><button role="tab" data-tab="roster">Employees</button><button role="tab" data-tab="settings">Settings</button>` : ""}
       <button role="tab" data-tab="signout" style="margin-left:auto">Sign out</button>
@@ -407,7 +408,7 @@ async function renderSubs(periodKey = currentPeriod().key) {
   const p = periodByKey(periodKey);
   const [{ data: subs, error }, { data: emps }, { data: att }, { data: firstAtt }] = await Promise.all([
     sb.from("submissions").select("*, employees(full_name, email)").eq("period_key", periodKey),
-    sb.from("employees").select("id, full_name, active").eq("active", true).order("full_name"),
+    sb.from("employees").select("id, full_name, active").eq("active", true).neq("role", "admin").order("full_name"),
     sb.from("session_attendance").select("employee_id, work_date, hours, training_sessions(name)").gte("work_date", iso(p.start)).lte("work_date", iso(p.end)),
     sb.from("session_attendance").select("work_date").order("work_date").limit(1),
   ]);

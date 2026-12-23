@@ -37,7 +37,7 @@ Deno.serve(async (req) => {
 
     const db = adminClient();
     const [{ data: emps, error: e1 }, { data: subs, error: e2 }] = await Promise.all([
-      db.from("employees").select("id, full_name, email, workdays").eq("active", true),
+      db.from("employees").select("id, full_name, email, workdays").eq("active", true).neq("role", "admin"), // admins don't submit
       db.from("submissions").select("employee_id").eq("period_key", period.key),
     ]);
     if (e1 || e2) throw new Error((e1 ?? e2)!.message);
