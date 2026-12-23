@@ -23,4 +23,4 @@ jobs:
       - name: Apply database migrations
         run: supabase db push --remote --yes --password "$SUPABASE_DB_PASSWORD"
       - name: Deploy edge functions
-        run: supabase functions deploy --project-ref "$SUPABASE_PROJECT_REF"
+        run: supabase functions deploy --remote="$SUPABASE_PROJECT_REF" --yes
