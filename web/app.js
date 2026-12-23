@@ -520,7 +520,7 @@ async function renderAttendance(dateStr = attDate || iso(new Date())) {
   const shown = [...today, ...otherSessions.filter((s) => marks[s.id])];
   const hidden = otherSessions.filter((s) => !marks[s.id]);
   // coaches whose timesheet comes from attendance; those scheduled on this weekday first
-  const sortedCoaches = [...coaches].sort((a, b) => ((b.workdays || []).includes(dow) - (a.workdays || []).includes(dow)) || a.full_name.localeCompare(b.full_name));
+  const sortedCoaches = [...coaches].sort((a, b) => a.full_name.localeCompare(b.full_name));
 
   const cardHtml = (s) => {
     const m = marks[s.id] || {};
@@ -528,7 +528,7 @@ async function renderAttendance(dateStr = attDate || iso(new Date())) {
     const last = Object.values(m).sort((a, b) => b.recorded_at.localeCompare(a.recorded_at))[0];
     return `<div class="panel session" data-sess="${s.id}">
       <div class="head" style="margin:0"><h3>${esc(s.name)}</h3><span class="pill ${on ? "" : "muted"}">${on} coach${on === 1 ? "" : "es"} · ${Number(s.hours)} hrs</span></div>
-      <div class="chips">${sortedCoaches.map((c) => `<button type="button" class="chip${(c.workdays || []).includes(dow) ? "" : " offday"}" data-emp="${c.id}" aria-pressed="${!!m[c.id]}">${esc(c.full_name)}</button>`).join("")}</div>
+      <div class="chips">${sortedCoaches.map((c) => `<button type="button" class="chip" data-emp="${c.id}" aria-pressed="${!!m[c.id]}">${esc(c.full_name)}</button>`).join("")}</div>
       <p class="note">${last ? `Last change by ${esc(names[last.recorded_by] || "admin")} at ${new Date(last.recorded_at).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" })}` : "No coaches marked yet"}</p>
     </div>`;
   };
