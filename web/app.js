@@ -250,6 +250,8 @@ async function renderSheet(periodKey = sheet?.periodKey || currentPeriod().key) 
 async function renderLockedSheet(periodKey) {
   document.querySelectorAll(".bar").forEach((b) => b.remove());
   const p = periodByKey(periodKey);
+  const { data: open } = await sb.from("payroll_open_periods").select("period_key").eq("period_key", periodKey).maybeSingle();
+  if (open) return renderOpenSheet(periodKey, p);
   $("view").innerHTML = `<div class="stack">
     <div class="panel">
       <label class="f">Pay period ${periodSelectHtml("periodSel", periodKey)}</label>
@@ -310,6 +312,106 @@ async function renderLockedSheet(periodKey) {
   btn.onclick = async () => {
     btn.disabled = true; btn.textContent = "Submitting…";
     const { data, error } = await sb.functions.invoke("submit-timesheet", { body: { period_key: periodKey, notes: $("notes").value.trim(), rows: [] } });
+    if (error) {
+      let msg = "Couldn't submit. Check your connection and try again.";
+      try { msg = (await error.context.json()).error || msg; } catch {}
+      toast(msg); btn.disabled = false; btn.textContent = existing ? "Submit again" : "Submit for payroll"; return;
+    }
+    toast(data.emailed ? `Submitted · ${money(data.total)} · emailed to admins` : `Submitted · ${money(data.total)}`);
+    await renderLockedSheet(periodKey);
+    if (!data.emailed && data.emailError) $("status").insertAdjacentHTML("beforeend", `<div class="notice" style="margin-top:8px">Saved for admins, but the email didn't go out: ${esc(data.emailError)}</div>`);
+  };
+}
+
+/* ── Opened period: coach picks their own days and sessions; recorded attendance stays locked in ── */
+async function renderOpenSheet(periodKey, p) {
+  $("view").innerHTML = `<div class="stack">
+    <div class="panel">
+      <label class="f">Pay period ${periodSelectHtml("periodSel", periodKey)}</label>
+      <p class="note">For this pay period, tap the sessions you coached each day. Sessions with a lock were already recorded in Attendance by Ckameron or Demitri and are included automatically. Paid ${fmt(p.pay)}.</p>
+      <div id="sessLegend" class="note"></div>
+      <div id="status"></div>
+    </div>
+    <div class="panel">
+      <h2>Your sessions</h2>
+      <div id="openDays" class="list"><div class="note">Loading…</div></div>
+      <label class="f">Notes for admins (optional)<textarea id="notes" rows="2" maxlength="1000" placeholder="e.g. covered for Gage on Dec 10"></textarea></label>
+    </div>
+  </div>`;
+  $("periodSel").onchange = (e) => renderLockedSheet(e.target.value);
+  if (tab !== "sheet") return;
+  const bar = document.createElement("div");
+  bar.className = "bar";
+  bar.innerHTML = `<div class="in"><div class="total"><small id="totalMeta"></small><span class="big" id="totalAmt">$0.00</span></div>
+    <button class="btn primary" id="submitBtn" disabled>Submit for payroll</button></div>`;
+  document.body.appendChild(bar);
+
+  const [{ data: sessions, error: sErr }, { data: att, error: aErr }, { data: existing }] = await Promise.all([
+    sb.from("training_sessions").select("id, name, hours, active, sort").order("sort").order("name"),
+    sb.from("session_attendance").select("work_date, session_id").eq("employee_id", me.id).gte("work_date", iso(p.start)).lte("work_date", iso(p.end)),
+    sb.from("submissions").select("*").eq("employee_id", me.id).eq("period_key", periodKey).maybeSingle(),
+  ]);
+  if (sErr || aErr) { $("openDays").innerHTML = `<div class="notice">${esc((sErr || aErr).message)}</div>`; return; }
+  const locked = {}; // date -> Set(session_id) recorded in Attendance
+  for (const a of att || []) (locked[a.work_date] ||= new Set()).add(a.session_id);
+  const lockedIds = new Set((att || []).map((a) => a.session_id));
+  const shown = (sessions || []).filter((x) => x.active || lockedIds.has(x.id));
+  const byId = Object.fromEntries((sessions || []).map((x) => [x.id, x]));
+  const short = (x) => x.name.split(" · ")[0];
+  $("sessLegend").innerHTML = shown.filter((x) => x.name.includes(" · ")).map((x) => `<b>${esc(short(x))}</b>: ${esc(x.name.split(" · ").slice(1).join(" · "))} (${Number(x.hours)} hr${Number(x.hours) === 1 ? "" : "s"})`).join("<br>");
+
+  const picked = {}; // date -> Set(session_id)
+  for (const r of existing?.rows || []) for (const id of r.session_ids || []) (picked[r.date] ||= new Set()).add(id);
+  for (const [d, set] of Object.entries(locked)) for (const id of set) (picked[d] ||= new Set()).add(id);
+
+  const paid = existing?.status === "paid";
+  const rate = Number(me.default_rate);
+  const days = [];
+  for (let d = new Date(p.start); d <= p.end; d.setDate(d.getDate() + 1)) days.push(iso(d));
+  const list = $("openDays"); list.innerHTML = "";
+  for (const k of days) {
+    const d = parseIso(k);
+    const el = document.createElement("div"); el.className = "item openday";
+    el.innerHTML = `<div class="who"><b>${WD[d.getDay()]} ${fmtShort(d)}</b><span class="dayhrs"></span></div>
+      <div class="chips">${shown.map((x) => {
+        const isLocked = locked[k]?.has(x.id);
+        return `<button type="button" class="chip${isLocked ? " locked" : ""}" data-s="${x.id}" aria-pressed="${!!picked[k]?.has(x.id)}" ${isLocked || paid ? "disabled" : ""} title="${esc(x.name)}${isLocked ? " (recorded in Attendance)" : ""}">${isLocked ? "🔒 " : ""}${esc(short(x))}</button>`;
+      }).join("")}</div>`;
+    el.querySelectorAll("[data-s]").forEach((b) => b.onclick = () => {
+      const set = (picked[k] ||= new Set());
+      set.has(b.dataset.s) ? set.delete(b.dataset.s) : set.add(b.dataset.s);
+      b.setAttribute("aria-pressed", set.has(b.dataset.s));
+      update();
+    });
+    list.appendChild(el);
+  }
+  function update() {
+    let hours = 0, n = 0;
+    list.querySelectorAll(".openday").forEach((el, i) => {
+      const h = [...(picked[days[i]] || [])].reduce((a, id) => a + Number(byId[id]?.hours || 0), 0);
+      el.querySelector(".dayhrs").textContent = h ? `${Math.round(h * 100) / 100} hrs · ${money(h * rate)}` : "";
+      el.classList.toggle("on", h > 0);
+      if (h) { hours += h; n++; }
+    });
+    hours = Math.round(hours * 100) / 100;
+    $("totalAmt").textContent = money(hours * rate);
+    $("totalMeta").textContent = `${n} day${n === 1 ? "" : "s"} · ${hours} hrs · ${money(rate)}/hr`;
+    $("submitBtn").disabled = paid || !n;
+  }
+  update();
+  $("notes").value = existing?.notes || "";
+  $("notes").disabled = paid;
+  const btn = $("submitBtn");
+  if (existing) {
+    $("status").innerHTML = `<div class="${paid ? "ok" : "notice"}">${paid ? "Paid" : "Submitted"} ${new Date(paid ? existing.paid_at || existing.submitted_at : existing.submitted_at).toLocaleDateString("en-US")} · ${money(existing.total)}${paid ? "" : " · You can change your sessions and submit again until it's paid."}</div>
+      <div class="acts" style="margin-top:8px"><button class="btn small" id="myPdf">Download my PDF</button></div>`;
+    $("myPdf").onclick = () => downloadPdf(existing.id, $("myPdf"));
+  }
+  btn.textContent = paid ? "Paid — locked" : existing ? "Submit again" : "Submit for payroll";
+  btn.onclick = async () => {
+    btn.disabled = true; btn.textContent = "Submitting…";
+    const rows = days.filter((k) => picked[k]?.size).map((k) => ({ date: k, session_ids: [...picked[k]] }));
+    const { data, error } = await sb.functions.invoke("submit-timesheet", { body: { period_key: periodKey, notes: $("notes").value.trim(), rows } });
     if (error) {
       let msg = "Couldn't submit. Check your connection and try again.";
       try { msg = (await error.context.json()).error || msg; } catch {}
@@ -406,16 +508,18 @@ async function renderSubs(periodKey = currentPeriod().key) {
   </div></div>`;
   $("subsPeriod").onchange = (e) => renderSubs(e.target.value);
   const p = periodByKey(periodKey);
-  const [{ data: subs, error }, { data: emps }, { data: att }, { data: firstAtt }] = await Promise.all([
+  const [{ data: subs, error }, { data: emps }, { data: att }, { data: firstAtt }, { data: openP }] = await Promise.all([
     sb.from("submissions").select("*, employees(full_name, email)").eq("period_key", periodKey),
     sb.from("employees").select("id, full_name, active").eq("active", true).neq("role", "admin").order("full_name"),
     sb.from("session_attendance").select("employee_id, work_date, hours, training_sessions(name)").gte("work_date", iso(p.start)).lte("work_date", iso(p.end)),
     sb.from("session_attendance").select("work_date").order("work_date").limit(1),
+    sb.from("payroll_open_periods").select("period_key").eq("period_key", periodKey).maybeSingle(),
   ]);
   if (error) { $("subsList").innerHTML = `<div class="notice">${esc(error.message)}</div>`; return; }
   const trackedFrom = firstAtt?.[0]?.work_date || null; // dates before attendance tracking began aren't checked
   const attBy = {};
   for (const a of att || []) (((attBy[a.employee_id] ||= {})[a.work_date]) ||= []).push({ hours: a.hours, session: a.training_sessions?.name || "Session" });
+  const attDays = new Set((att || []).map((a) => a.work_date)); // days attendance was taken this period
   subs.sort((a, b) => a.employees.full_name.localeCompare(b.employees.full_name));
   const total = subs.reduce((a, s) => a + Number(s.total), 0);
   const paid = subs.filter((s) => s.status === "paid").length;
@@ -428,7 +532,7 @@ async function renderSubs(periodKey = currentPeriod().key) {
       <span class="pill ${s.status === "paid" ? "" : "warn"}">${s.status === "paid" ? "Paid" : "Awaiting payment"}</span>
       <span class="money">${money(s.total)}</span>
       <div class="acts"><button class="btn small" data-pdf>PDF</button><button class="btn small" data-paid>${s.status === "paid" ? "Reopen" : "Mark paid"}</button></div>
-      ${attendanceCheckHtml(s, attBy[s.employee_id] || {}, trackedFrom, p)}`;
+      ${attendanceCheckHtml(s, attBy[s.employee_id] || {}, trackedFrom, p, openP ? attDays : null)}`;
     const tog = el.querySelector("[data-issues]");
     if (tog) tog.onclick = () => { const box = el.querySelector(".issues"); box.hidden = !box.hidden; tog.textContent = box.hidden ? "Show details" : "Hide details"; };
     el.querySelector("[data-pdf]").onclick = (e) => downloadPdf(s.id, e.target);
@@ -453,7 +557,8 @@ async function renderSubs(periodKey = currentPeriod().key) {
 
 /* ── Compare a submission with recorded session attendance ── */
 // recs: { 'YYYY-MM-DD': [{hours, session}] } for one coach
-function attendanceCheckHtml(s, recs, trackedFrom, p) {
+// attDays (opened periods only): coaches entered their own sessions, so only days attendance was taken are checked
+function attendanceCheckHtml(s, recs, trackedFrom, p, attDays = null) {
   if (!trackedFrom) return `<div class="attcheck"><span class="pill muted">Attendance not tracked yet</span></div>`;
   const issues = [];
   const claimed = new Set();
@@ -463,6 +568,7 @@ function attendanceCheckHtml(s, recs, trackedFrom, p) {
   for (const r of s.rows) {
     claimed.add(r.date);
     if (r.date < trackedFrom) continue;
+    if (attDays && !attDays.has(r.date)) continue;
     const list = recs[r.date] || [];
     if (!list.length) issues.push(`${dayLabel(r.date)}: claimed ${r.hours} hrs, not marked on any session`);
     else if (Number(r.hours) > sum(list)) issues.push(`${dayLabel(r.date)}: claimed ${r.hours} hrs, sessions add up to ${sum(list)} hrs (${names(list)})`);
@@ -470,7 +576,7 @@ function attendanceCheckHtml(s, recs, trackedFrom, p) {
   for (const k of Object.keys(recs).sort()) {
     if (!claimed.has(k)) issues.push(`${dayLabel(k)}: ran ${names(recs[k])} (${sum(recs[k])} hrs) but not on timesheet`);
   }
-  const partial = trackedFrom > iso(p.start) ? ` · checked from ${fmtShort(parseIso(trackedFrom))}` : "";
+  const partial = attDays ? ` · coach-entered; checked on ${attDays.size} attendance day${attDays.size === 1 ? "" : "s"}` : trackedFrom > iso(p.start) ? ` · checked from ${fmtShort(parseIso(trackedFrom))}` : "";
   if (!issues.length) return `<div class="attcheck"><span class="pill">✓ Matches attendance${partial}</span></div>`;
   return `<div class="attcheck"><span class="pill bad">${issues.length} attendance mismatch${issues.length === 1 ? "" : "es"}${partial}</span>
     <button class="btn link small" data-issues>Show details</button>
@@ -660,6 +766,11 @@ async function renderSettings() {
     <div class="acts"><button class="btn primary" id="saveSettings">Save</button></div>
   </div>
   <div class="panel">
+    <h2>Coach self-entry</h2>
+    <p class="note">Normally coaches' timesheets come only from Attendance. Open a pay period to let them tap the days and sessions they coached themselves (for a month where attendance wasn't taken every day). Days recorded in Attendance stay locked in, and Submissions still checks those days.</p>
+    <div id="openList" class="list"></div>
+  </div>
+  <div class="panel">
     <h2 id="sessFormTitle">Sessions</h2>
     <p class="note">The sessions coaches are marked on in Attendance. Length sets how many hours each session counts for when timesheets are checked.</p>
     <input type="hidden" id="sessId">
@@ -701,6 +812,30 @@ async function renderSettings() {
     }
   }
   loadSess();
+  async function loadOpen() {
+    const cur = currentPeriod().key;
+    const shift = (k, n) => { const [y, m] = k.split("-").map(Number); const d = new Date(y, m - 1 + n, 1); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`; };
+    const keys = [shift(cur, -1), cur, shift(cur, 1)];
+    const { data, error } = await sb.from("payroll_open_periods").select("period_key").in("period_key", keys);
+    const box = $("openList");
+    if (error) { box.innerHTML = `<div class="notice">${esc(error.message)}</div>`; return; }
+    const open = new Set((data || []).map((r) => r.period_key));
+    box.innerHTML = "";
+    for (const k of keys) {
+      const pp = periodByKey(k), isOpen = open.has(k);
+      const el = document.createElement("div"); el.className = "item";
+      el.innerHTML = `<div class="who"><b>${fmtShort(pp.start)} – ${fmtShort(pp.end)}</b><span>Paid ${fmt(pp.pay)}${k === cur ? " · current period" : ""}</span></div>
+        <span class="pill ${isOpen ? "warn" : "muted"}">${isOpen ? "Coaches fill in" : "From attendance"}</span>
+        <div class="acts"><button class="btn small">${isOpen ? "Close" : "Open to coaches"}</button></div>`;
+      el.querySelector("button").onclick = async () => {
+        const { error } = isOpen ? await sb.from("payroll_open_periods").delete().eq("period_key", k) : await sb.from("payroll_open_periods").insert({ period_key: k });
+        if (error) return toast(error.message);
+        toast(isOpen ? "Closed: timesheets come from attendance only" : "Opened: coaches can fill in their sessions"); loadOpen();
+      };
+      box.appendChild(el);
+    }
+  }
+  loadOpen();
   const { data } = await sb.from("settings").select("admin_emails").eq("id", 1).single();
   $("adminEmails").value = (data?.admin_emails || []).join(", ");
   $("saveSettings").onclick = async () => {

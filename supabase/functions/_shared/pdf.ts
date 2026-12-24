@@ -7,6 +7,7 @@ export interface TimesheetRow {
   rate: number;
   extra?: boolean;
   sessions?: string[];
+  session_ids?: string[];
 }
 
 export interface TimesheetForPdf {

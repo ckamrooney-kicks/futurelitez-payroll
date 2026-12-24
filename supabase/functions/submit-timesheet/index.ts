@@ -37,23 +37,55 @@ Deno.serve(async (req) => {
       const iso = (d: Date) => d.toISOString().slice(0, 10);
       const { data: att, error: attErr } = await admin
         .from("session_attendance")
-        .select("work_date, hours, training_sessions(name)")
+        .select("work_date, hours, session_id, training_sessions(name)")
         .eq("employee_id", emp.id)
         .gte("work_date", iso(period.start))
         .lte("work_date", iso(period.end))
         .order("work_date");
       if (attErr) return json({ error: attErr.message }, 500);
-      const byDate: Record<string, { hours: number; sessions: string[] }> = {};
-      for (const a of att ?? []) {
-        const d = (byDate[a.work_date] ||= { hours: 0, sessions: [] });
+      const byDate: Record<string, { hours: number; sessions: string[]; ids: string[] }> = {};
+      const { data: open } = await admin.from("payroll_open_periods").select("period_key").eq("period_key", periodKey).maybeSingle();
+      if (open) {
+        // Opened period: the coach picks days and sessions; anything recorded in Attendance is always included.
+        const { data: sess, error: sErr } = await admin.from("training_sessions").select("id, name, hours");
+        if (sErr) return json({ error: sErr.message }, 500);
+        const sById = new Map((sess ?? []).map((x) => [x.id, x]));
+        const picked: Record<string, Set<string>> = {};
+        for (const a of att ?? []) (picked[a.work_date] ||= new Set()).add("att:" + a.session_id);
+        const startIso = iso(period.start), endIso = iso(period.end);
+        for (const r of (Array.isArray(body?.rows) ? body.rows : []).slice(0, 40)) {
+          const date = String(r?.date ?? "");
+          if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || date < startIso || date > endIso) return json({ error: `${date} isn't in this pay period.` }, 400);
+          for (const id of Array.isArray(r?.session_ids) ? r.session_ids : []) {
+            if (!sById.has(String(id))) return json({ error: "One of the sessions picked no longer exists. Reload and try again." }, 400);
+            const set = (picked[date] ||= new Set());
+            if (!set.has("att:" + id)) set.add("own:" + id);
+          }
+        }
+        for (const a of att ?? []) {
+          const d = (byDate[a.work_date] ||= { hours: 0, sessions: [], ids: [] }); d.ids.push(a.session_id);
+          d.hours += Number(a.hours);
+          // deno-lint-ignore no-explicit-any
+          d.sessions.push((a as any).training_sessions?.name ?? "Session");
+        }
+        for (const [date, set] of Object.entries(picked)) {
+          for (const tag of set) {
+            if (!tag.startsWith("own:")) continue;
+            const s = sById.get(tag.slice(4))!;
+            const d = (byDate[date] ||= { hours: 0, sessions: [], ids: [] });
+            d.hours += Number(s.hours); d.sessions.push(s.name); d.ids.push(s.id);
+          }
+        }
+      } else for (const a of att ?? []) {
+        const d = (byDate[a.work_date] ||= { hours: 0, sessions: [], ids: [] }); d.ids.push(a.session_id);
         d.hours += Number(a.hours);
         // deno-lint-ignore no-explicit-any
         d.sessions.push((a as any).training_sessions?.name ?? "Session");
       }
       rows = Object.keys(byDate).sort().map((date) => ({
-        date, hours: Math.round(byDate[date].hours * 100) / 100, rate: Number(emp.default_rate), sessions: byDate[date].sessions,
+        date, hours: Math.round(byDate[date].hours * 100) / 100, rate: Number(emp.default_rate), sessions: byDate[date].sessions, session_ids: byDate[date].ids,
       }));
-      if (rows.length === 0) return json({ error: "No sessions have been recorded for you in this pay period yet. Check with Ckameron or Demitri." }, 400);
+      if (rows.length === 0) return json({ error: "No sessions for this pay period yet. Pick the sessions you coached, or check with Ckameron or Demitri." }, 400);
       if (rows.some((r) => r.hours > 12)) return json({ error: "A day adds up to more than 12 hours of sessions. Ask Ckameron or Demitri to check attendance." }, 400);
     } else {
       if (!Array.isArray(body?.rows) || body.rows.length === 0) return json({ error: "Tick at least one date you worked." }, 400);
