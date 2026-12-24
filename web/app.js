@@ -357,8 +357,8 @@ async function renderOpenSheet(periodKey, p) {
   const lockedIds = new Set((att || []).map((a) => a.session_id));
   const shown = (sessions || []).filter((x) => x.active || lockedIds.has(x.id));
   const byId = Object.fromEntries((sessions || []).map((x) => [x.id, x]));
-  const short = (x) => x.name.split(" · ")[0];
-  $("sessLegend").innerHTML = shown.filter((x) => x.name.includes(" · ")).map((x) => `<b>${esc(short(x))}</b>: ${esc(x.name.split(" · ").slice(1).join(" · "))} (${Number(x.hours)} hr${Number(x.hours) === 1 ? "" : "s"})`).join("<br>");
+  const short = (x) => x.name;
+  $("sessLegend").innerHTML = shown.map((x) => `<b>${esc(x.name)}</b>: ${Number(x.hours)} hr${Number(x.hours) === 1 ? "" : "s"}`).join("<br>");
 
   const picked = {}; // date -> Set(session_id)
   for (const r of existing?.rows || []) for (const id of r.session_ids || []) (picked[r.date] ||= new Set()).add(id);
