@@ -361,7 +361,7 @@ async function renderOpenSheet(periodKey, p) {
   $("sessLegend").innerHTML = shown.map((x) => `<b>${esc(x.name)}</b>: ${Number(x.hours)} hr${Number(x.hours) === 1 ? "" : "s"}`).join("<br>");
 
   const picked = {}; // date -> Set(session_id)
-  for (const r of existing?.rows || []) for (const id of r.session_ids || []) (picked[r.date] ||= new Set()).add(id);
+  for (const r of existing?.rows || []) for (const id of r.session_ids || []) if (shown.some((x) => x.id === id)) (picked[r.date] ||= new Set()).add(id);
   for (const [d, set] of Object.entries(locked)) for (const id of set) (picked[d] ||= new Set()).add(id);
 
   const paid = existing?.status === "paid";
